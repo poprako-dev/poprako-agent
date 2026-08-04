@@ -1,0 +1,10 @@
+/target
+**/target/
+
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+
+worktrees/

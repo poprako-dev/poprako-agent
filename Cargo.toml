@@ -1,0 +1,17 @@
+[package]
+name = "poprako-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Agent abstraction traits and types for the PopRaKo ecosystem"
+license = "MIT"
+repository = "https://github.com/poprako-dev/poprako-agent"
+documentation = "https://docs.rs/poprako-agent"
+readme = "README.md"
+keywords = ["agent", "abstraction", "async", "trait", "poprako"]
+categories = ["asynchronous", "rust-patterns"]
+
+[dependencies]
+
+[lints.clippy]
+mod_module_files = "deny"
