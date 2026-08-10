@@ -1,6 +1,7 @@
 mod cell;
-mod engine;
-mod runtime;
+
+pub mod engine;
+pub mod runtime;
 
 pub use cell::context::Context;
 pub use cell::context::message::Message;

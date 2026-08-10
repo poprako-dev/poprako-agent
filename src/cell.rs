@@ -8,6 +8,7 @@ use crate::cell::ready::Ready;
 use crate::cell::state::State;
 
 pub mod error;
+pub mod id;
 
 pub mod context;
 pub mod state;
