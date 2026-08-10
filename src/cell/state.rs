@@ -1,7 +1,4 @@
-pub enum State<I>
-where
-    I: Eq,
-{
+pub enum State<I> {
     Standby,
     WaitModel,
     WaitTools { pending: Vec<I> },
