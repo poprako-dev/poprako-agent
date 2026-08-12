@@ -1,0 +1,62 @@
+[linters]
+no-inline-tests = true
+spacing-style = true
+use-style = true
+generic-where = true
+no-type-hint = true
+item-layout = true
+doc-comment-coverage = true
+forbidden-identifiers = true
+module-dependency = true
+visibility-style = true
+trait-use-anonymous = true
+no-unnamed-fields = true
+
+# forbidden-identifiers 的项目 section 会整体替换默认词表（defaults.toml）。
+# result 规则当前不启用，故这里声明除 result 外的完整词表。
+[forbidden-identifiers]
+exclude_filenames = ["schema.rs"]
+
+[[forbidden-identifiers.words]]
+word = "res"
+code = "FBD002"
+message = "'res' is a forbidden abbreviation of 'result'"
+
+[[forbidden-identifiers.words]]
+word = "error"
+code = "FBD003"
+message = "'error' is forbidden — use 'err' instead"
+
+[[forbidden-identifiers.words]]
+word = "closure"
+code = "FBD005"
+message = "'closure' is a forbidden word"
+
+[[forbidden-identifiers.words]]
+word = "connection"
+code = "FBD006"
+message = "'connection' is forbidden — use 'conn'"
+
+[[forbidden-identifiers.words]]
+word = "txn"
+code = "FBD007"
+message = "'txn' is a forbidden abbreviation of 'transaction'"
+
+[[forbidden-identifiers.words]]
+word = "tx"
+code = "FBD008"
+message = "'tx' is a forbidden abbreviation of 'transaction'"
+
+[[forbidden-identifiers.words]]
+word = "extension"
+code = "FBD010"
+message = "'extension' is forbidden — use 'ext' instead"
+
+[[forbidden-identifiers.words]]
+word = "previous"
+code = "FBD011"
+message = "'previous' is forbidden — use 'prev' instead"
+
+# message/model/tool 是纯 DTO 层，允许 public struct field
+[visibility-style]
+allow_public_fields = ["agent::message", "agent::model", "agent::tool"]

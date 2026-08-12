@@ -1,0 +1,3 @@
+[submodule "linters/rust-style-lint"]
+	path = linters/rust-style-lint
+	url = git@github.com:ATOMLubover/rust-style-lint.git
