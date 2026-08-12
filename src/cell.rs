@@ -3,7 +3,7 @@ mod state;
 
 /// Protocol errors produced by a cell.
 pub mod error;
-/// Identifiers correlating model and tool calls.
+/// Identifiers correlating agent model calls.
 pub mod id;
 /// Operation notices accepted by a cell.
 pub mod notice;
@@ -16,8 +16,9 @@ mod tests;
 use std::collections::HashSet;
 
 use crate::cell::error::{Error, NoticeKind};
-use crate::cell::id::{ModelCallId, ToolCallId};
+use crate::cell::id::ModelCallId;
 use crate::cell::state::State;
+use crate::engine::tool::call::ToolCallId;
 
 pub use notice::Notice;
 pub use ready::Ready;

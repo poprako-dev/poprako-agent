@@ -1,4 +1,5 @@
-use crate::cell::id::{ModelCallId, ToolCallId};
+use crate::cell::id::ModelCallId;
+use crate::engine::tool::call::ToolCallId;
 
 /// Operation tokens emitted by an agent cell.
 #[derive(Debug, PartialEq, Eq)]

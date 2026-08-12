@@ -1,4 +1,5 @@
-use crate::cell::id::{ModelCallId, ToolCallId};
+use crate::cell::id::ModelCallId;
+use crate::engine::tool::call::ToolCallId;
 
 /// A completion notice whose acceptance depends on the current state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

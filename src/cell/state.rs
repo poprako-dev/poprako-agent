@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
-use crate::cell::id::{ModelCallId, ToolCallId};
+use crate::cell::id::ModelCallId;
+use crate::engine::tool::call::ToolCallId;
 
 /// The control state of one agent execution loop.
 pub enum State {

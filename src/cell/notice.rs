@@ -1,4 +1,5 @@
-use crate::cell::id::{ModelCallId, ToolCallId};
+use crate::cell::id::ModelCallId;
+use crate::engine::tool::call::ToolCallId;
 
 /// An operation request or completion delivered to an agent cell.
 pub enum Notice {
