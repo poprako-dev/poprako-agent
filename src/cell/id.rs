@@ -15,6 +15,7 @@ impl ModelCallId {
 }
 
 impl Default for ModelCallId {
+    // Generates a fresh model call id.
     fn default() -> Self {
         Self::new()
     }
@@ -32,6 +33,7 @@ impl ToolCallId {
 }
 
 impl From<String> for ToolCallId {
+    // Wraps the protocol value.
     fn from(value: String) -> Self {
         Self(value)
     }

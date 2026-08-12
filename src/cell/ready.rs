@@ -4,9 +4,17 @@ use crate::cell::id::{ModelCallId, ToolCallId};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ready {
     /// Authorizes one model call.
-    CallModel { call_id: ModelCallId },
+    CallModel {
+        /// The id of the authorized model call.
+        call_id: ModelCallId,
+    },
+
     /// Requests execution of the model's tool calls.
-    CallTools { tools: Vec<ToolCallId> },
+    CallTools {
+        /// The tool call ids to execute.
+        tools: Vec<ToolCallId>,
+    },
+
     /// Reports that no operation is in flight.
     Standby,
 }
