@@ -1,329 +1,265 @@
 use super::*;
 
-use crate::cell::context::model::ModelArtifact;
-use crate::cell::context::tool::call::{ToolArtifact, ToolCall};
+use crate::cell::error::NoticeKind;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TestToolCall {
-    id: u8,
+fn tool_call_id(value: &str) -> ToolCallId {
+    ToolCallId::new(value.to_string())
 }
 
-impl ToolCall for TestToolCall {
-    type Id = u8;
+fn start_model(cell: &mut AgentCell) -> ModelCallId {
+    let ready = cell.handle(Notice::CallModel).unwrap();
 
-    fn id(&self) -> &Self::Id {
-        &self.id
-    }
-}
+    let Some(Ready::CallModel { call_id }) = ready else {
+        panic!("expected a model call token");
+    };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TestModelArtifact {
-    content: &'static str,
-    tool_calls: Vec<TestToolCall>,
-}
-
-impl ModelArtifact for TestModelArtifact {
-    type ToolCall = TestToolCall;
-
-    fn tool_calls(&self) -> &[Self::ToolCall] {
-        &self.tool_calls
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TestToolArtifact {
-    call_id: u8,
-    content: &'static str,
-}
-
-impl ToolArtifact for TestToolArtifact {
-    type CallId = u8;
-
-    fn call_id(&self) -> &Self::CallId {
-        &self.call_id
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TestMessage {
-    Invocation(String),
-    Model(TestModelArtifact),
-    Tool(TestToolArtifact),
-}
-
-impl From<String> for TestMessage {
-    fn from(value: String) -> Self {
-        Self::Invocation(value)
-    }
-}
-
-impl From<TestModelArtifact> for TestMessage {
-    fn from(value: TestModelArtifact) -> Self {
-        Self::Model(value)
-    }
-}
-
-impl From<TestToolArtifact> for TestMessage {
-    fn from(value: TestToolArtifact) -> Self {
-        Self::Tool(value)
-    }
-}
-
-impl Message for TestMessage {
-    type ToolCall = TestToolCall;
-    type Invocation = String;
-    type ModelArtifact = TestModelArtifact;
-    type ToolArtifact = TestToolArtifact;
-}
-
-#[derive(Clone, Debug, Default)]
-struct TestContext {
-    messages: Vec<TestMessage>,
-}
-
-impl Context for TestContext {
-    type Message = TestMessage;
-
-    fn append(&mut self, message: Self::Message) {
-        self.messages.push(message);
-    }
-}
-
-fn model_artifact(content: &'static str, ids: &[u8]) -> TestModelArtifact {
-    TestModelArtifact {
-        content,
-        tool_calls: ids.iter().map(|id| TestToolCall { id: *id }).collect(),
-    }
+    call_id
 }
 
 #[test]
-fn invocation_starts_model_and_busy_invocation_is_buffered() {
-    let mut cell = AgentCell::<TestContext>::default();
+fn standby_issues_a_model_token() {
+    let mut cell = AgentCell::default();
+    let call_id = start_model(&mut cell);
 
-    let ready = cell
-        .handle(Notice::Invocate {
-            invocation: "first".to_string(),
-        })
-        .unwrap();
-
-    assert!(matches!(cell.state, State::WaitModel));
-    assert_eq!(cell.context.messages.len(), 1);
-    assert!(matches!(&ready[..], [Ready::CallModel { .. }]));
-
-    let ready = cell
-        .handle(Notice::Invocate {
-            invocation: "second".to_string(),
-        })
-        .unwrap();
-
-    assert!(ready.is_empty());
-    assert_eq!(cell.context.messages.len(), 1);
-    assert_eq!(cell.buffer, vec!["second".to_string()]);
-}
-
-#[test]
-fn model_calls_tools_and_rejects_duplicate_ids() {
-    let mut cell = AgentCell::<TestContext>::default();
-
-    cell.handle(Notice::Invocate {
-        invocation: "start".to_string(),
-    })
-    .unwrap();
-
-    let result = cell.handle(Notice::Model {
-        artifact: model_artifact("duplicate", &[1, 1]),
-        context: None,
-    });
-
+    assert!(!call_id.as_str().is_empty());
     assert!(matches!(
+        cell.state,
+        State::WaitModel { call_id: pending } if pending == call_id
+    ));
+}
+
+#[test]
+fn busy_call_model_is_rejected_without_changing_state() {
+    let mut cell = AgentCell::default();
+    let call_id = start_model(&mut cell);
+
+    let result = cell.handle(Notice::CallModel);
+
+    assert_eq!(
         result,
-        Err(Error::DuplicateToolCall { call_id: 1 })
-    ));
-    assert!(matches!(cell.state, State::WaitModel));
-    assert_eq!(cell.context.messages.len(), 1);
-
-    let ready = cell
-        .handle(Notice::Model {
-            artifact: model_artifact("tools", &[1, 2]),
-            context: None,
+        Err(Error::UnacceptableNotice {
+            notice: NoticeKind::CallModel,
         })
-        .unwrap();
-
+    );
     assert!(matches!(
-        &cell.state,
-        State::WaitTools { pending } if pending == &[1, 2]
-    ));
-    assert!(matches!(
-        &ready[..],
-        [
-            Ready::CallTool {
-                tool_call: TestToolCall { id: 1 }
-            },
-            Ready::CallTool {
-                tool_call: TestToolCall { id: 2 }
-            }
-        ]
+        cell.state,
+        State::WaitModel { call_id: pending } if pending == call_id
     ));
 }
 
 #[test]
-fn final_tool_flushes_buffer_before_calling_model() {
-    let mut cell = AgentCell::<TestContext>::default();
+fn wrong_and_late_model_tokens_are_rejected() {
+    let mut first_cell = AgentCell::default();
+    let expected = start_model(&mut first_cell);
+    let mut second_cell = AgentCell::default();
+    let wrong = start_model(&mut second_cell);
 
-    cell.handle(Notice::Invocate {
-        invocation: "first".to_string(),
-    })
-    .unwrap();
-    cell.handle(Notice::Invocate {
-        invocation: "buffered".to_string(),
-    })
-    .unwrap();
-    cell.handle(Notice::Model {
-        artifact: model_artifact("tools", &[1, 2]),
-        context: None,
-    })
-    .unwrap();
-
-    let ready = cell
-        .handle(Notice::Tool {
-            artifact: TestToolArtifact {
-                call_id: 1,
-                content: "one",
-            },
-        })
-        .unwrap();
-
-    assert!(ready.is_empty());
-
-    let ready = cell
-        .handle(Notice::Tool {
-            artifact: TestToolArtifact {
-                call_id: 2,
-                content: "two",
-            },
-        })
-        .unwrap();
-
-    assert!(matches!(cell.state, State::WaitModel));
-    assert!(cell.buffer.is_empty());
-    assert!(matches!(&ready[..], [Ready::CallModel { .. }]));
-    assert!(matches!(
-        cell.context.messages.last(),
-        Some(TestMessage::Invocation(invocation)) if invocation == "buffered"
-    ));
-}
-
-#[test]
-fn model_without_tools_finishes_and_rebuilt_context_is_used() {
-    let mut cell = AgentCell::<TestContext>::default();
-
-    cell.handle(Notice::Invocate {
-        invocation: "discarded by rebuild".to_string(),
-    })
-    .unwrap();
-
-    let replacement = TestContext {
-        messages: vec![TestMessage::Invocation("rebuilt".to_string())],
-    };
-    let artifact = model_artifact("done", &[]);
-    let ready = cell
-        .handle(Notice::Model {
-            artifact: artifact.clone(),
-            context: Some(replacement),
-        })
-        .unwrap();
-
-    assert!(matches!(cell.state, State::Standby));
-    assert_eq!(cell.context.messages.len(), 2);
-    assert!(matches!(
-        &ready[..],
-        [Ready::Finish { artifact: ready_artifact }] if ready_artifact == &artifact
-    ));
-}
-
-#[test]
-fn unknown_tool_is_rejected_and_cancel_resets_cell() {
-    let mut cell = AgentCell::<TestContext>::default();
-
-    cell.handle(Notice::Invocate {
-        invocation: "start".to_string(),
-    })
-    .unwrap();
-    cell.handle(Notice::Invocate {
-        invocation: "buffered".to_string(),
-    })
-    .unwrap();
-    cell.handle(Notice::Model {
-        artifact: model_artifact("tool", &[1]),
-        context: None,
-    })
-    .unwrap();
-
-    let result = cell.handle(Notice::Tool {
-        artifact: TestToolArtifact {
-            call_id: 2,
-            content: "unknown",
-        },
+    let result = first_cell.handle(Notice::ModelFinish {
+        call_id: wrong.clone(),
+        tools: Vec::new(),
     });
 
-    assert!(matches!(result, Err(Error::UnknownToolCall { call_id: 2 })));
+    assert_eq!(result, Err(Error::UnknownModelCall { call_id: wrong }));
     assert!(matches!(
-        &cell.state,
-        State::WaitTools { pending } if pending == &[1]
+        &first_cell.state,
+        State::WaitModel { call_id: pending } if pending == &expected
     ));
 
-    let ready = cell.handle(Notice::Cancel).unwrap();
-
-    assert!(matches!(cell.state, State::Standby));
-    assert!(cell.buffer.is_empty());
-    assert!(matches!(&ready[..], [Ready::Cancel]));
-}
-
-#[test]
-fn out_of_state_notice_is_rejected_and_carried_in_error() {
-    let mut cell = AgentCell::<TestContext>::default();
-
-    let result = cell.handle(Notice::Tool {
-        artifact: TestToolArtifact {
-            call_id: 1,
-            content: "unsolicited",
-        },
+    first_cell.handle(Notice::Cancel).unwrap();
+    let result = first_cell.handle(Notice::ModelFinish {
+        call_id: expected,
+        tools: Vec::new(),
     });
-
-    let Err(Error::UnacceptableNotice { notice }) = result else {
-        panic!("expected the tool notice to be rejected as unacceptable");
-    };
-
-    let Notice::Tool { artifact } = notice else {
-        panic!("the carried notice should be the rejected tool notice");
-    };
 
     assert_eq!(
-        artifact,
-        TestToolArtifact {
-            call_id: 1,
-            content: "unsolicited",
-        }
+        result,
+        Err(Error::UnacceptableNotice {
+            notice: NoticeKind::ModelFinish,
+        })
     );
 }
 
 #[test]
-fn notice_and_error_are_formattable() {
-    let notice = Notice::<TestContext>::Tool {
-        artifact: TestToolArtifact {
-            call_id: 7,
-            content: "hi",
-        },
-    };
-    assert_eq!(
-        notice.to_string(),
-        r#"tool artifact: TestToolArtifact { call_id: 7, content: "hi" }"#
-    );
-    assert_eq!(Notice::<TestContext>::Cancel.to_string(), "cancel");
+fn model_without_tools_returns_to_standby() {
+    let mut cell = AgentCell::default();
+    let call_id = start_model(&mut cell);
 
-    let error = Error::<TestContext>::UnacceptableNotice {
-        notice: Notice::<TestContext>::Cancel,
-    };
-    assert_eq!(error.to_string(), "unacceptable notice: cancel");
-    assert!(format!("{:?}", error).starts_with("UnacceptableNotice"));
+    let ready = cell
+        .handle(Notice::ModelFinish {
+            call_id,
+            tools: Vec::new(),
+        })
+        .unwrap();
+
+    assert_eq!(ready, Some(Ready::Standby));
+    assert!(matches!(cell.state, State::Standby));
+}
+
+#[test]
+fn model_emits_one_complete_tool_batch() {
+    let mut cell = AgentCell::default();
+    let call_id = start_model(&mut cell);
+    let tools = vec![tool_call_id("a"), tool_call_id("b")];
+
+    let ready = cell
+        .handle(Notice::ModelFinish {
+            call_id,
+            tools: tools.clone(),
+        })
+        .unwrap();
+
+    assert_eq!(
+        ready,
+        Some(Ready::CallTools {
+            tools: tools.clone()
+        })
+    );
+    assert!(matches!(
+        &cell.state,
+        State::WaitTools { tools: pending }
+            if pending.len() == 2 && tools.iter().all(|call_id| pending.contains(call_id))
+    ));
+}
+
+#[test]
+fn duplicate_tool_ids_are_rejected_without_changing_state() {
+    let mut cell = AgentCell::default();
+    let model_call_id = start_model(&mut cell);
+
+    let result = cell.handle(Notice::ModelFinish {
+        call_id: model_call_id.clone(),
+        tools: vec![tool_call_id("a"), tool_call_id("a")],
+    });
+
+    assert_eq!(
+        result,
+        Err(Error::DuplicateToolCall {
+            call_id: tool_call_id("a"),
+        })
+    );
+    assert!(matches!(
+        cell.state,
+        State::WaitModel { call_id } if call_id == model_call_id
+    ));
+}
+
+#[test]
+fn tool_completions_return_none_until_the_batch_is_complete() {
+    let mut cell = AgentCell::default();
+    let call_id = start_model(&mut cell);
+    cell.handle(Notice::ModelFinish {
+        call_id,
+        tools: vec![tool_call_id("a"), tool_call_id("b")],
+    })
+    .unwrap();
+
+    let ready = cell
+        .handle(Notice::ToolFinish {
+            call_id: tool_call_id("a"),
+        })
+        .unwrap();
+    assert_eq!(ready, None);
+
+    let duplicate = cell.handle(Notice::ToolFinish {
+        call_id: tool_call_id("a"),
+    });
+    assert_eq!(
+        duplicate,
+        Err(Error::UnknownToolCall {
+            call_id: tool_call_id("a"),
+        })
+    );
+
+    let ready = cell
+        .handle(Notice::ToolFinish {
+            call_id: tool_call_id("b"),
+        })
+        .unwrap();
+    assert_eq!(ready, Some(Ready::Standby));
+    assert!(matches!(cell.state, State::Standby));
+}
+
+#[test]
+fn unknown_tool_and_call_model_during_tools_are_rejected() {
+    let mut cell = AgentCell::default();
+    let call_id = start_model(&mut cell);
+    cell.handle(Notice::ModelFinish {
+        call_id,
+        tools: vec![tool_call_id("expected")],
+    })
+    .unwrap();
+
+    let unknown = cell.handle(Notice::ToolFinish {
+        call_id: tool_call_id("unknown"),
+    });
+    assert_eq!(
+        unknown,
+        Err(Error::UnknownToolCall {
+            call_id: tool_call_id("unknown"),
+        })
+    );
+
+    let call_model = cell.handle(Notice::CallModel);
+    assert_eq!(
+        call_model,
+        Err(Error::UnacceptableNotice {
+            notice: NoticeKind::CallModel,
+        })
+    );
+    assert!(matches!(
+        &cell.state,
+        State::WaitTools { tools }
+            if tools.len() == 1 && tools.contains(&tool_call_id("expected"))
+    ));
+}
+
+#[test]
+fn cancel_invalidates_model_and_tool_tokens() {
+    let mut model_cell = AgentCell::default();
+    let model_call_id = start_model(&mut model_cell);
+
+    assert_eq!(model_cell.handle(Notice::Cancel), Ok(Some(Ready::Standby)));
+    assert_eq!(
+        model_cell.handle(Notice::ModelFinish {
+            call_id: model_call_id,
+            tools: Vec::new(),
+        }),
+        Err(Error::UnacceptableNotice {
+            notice: NoticeKind::ModelFinish,
+        })
+    );
+
+    let mut tool_cell = AgentCell::default();
+    let call_id = start_model(&mut tool_cell);
+    tool_cell
+        .handle(Notice::ModelFinish {
+            call_id,
+            tools: vec![tool_call_id("tool")],
+        })
+        .unwrap();
+
+    assert_eq!(tool_cell.handle(Notice::Cancel), Ok(Some(Ready::Standby)));
+    assert_eq!(
+        tool_cell.handle(Notice::ToolFinish {
+            call_id: tool_call_id("tool"),
+        }),
+        Err(Error::UnacceptableNotice {
+            notice: NoticeKind::ToolFinish,
+        })
+    );
+}
+
+#[test]
+fn consecutive_model_calls_receive_different_tokens() {
+    let mut cell = AgentCell::default();
+    let first = start_model(&mut cell);
+    cell.handle(Notice::ModelFinish {
+        call_id: first.clone(),
+        tools: Vec::new(),
+    })
+    .unwrap();
+
+    let second = start_model(&mut cell);
+
+    assert_ne!(first, second);
 }

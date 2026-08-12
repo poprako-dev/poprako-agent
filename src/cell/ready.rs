@@ -1,18 +1,12 @@
-use crate::cell::context::Context;
-use crate::cell::context::message::Message;
+use crate::cell::id::{ModelCallId, ToolCallId};
 
-pub enum Ready<C>
-where
-    C: Context,
-{
-    CallModel {
-        context: C,
-    },
-    CallTool {
-        tool_call: <C::Message as Message>::ToolCall,
-    },
-    Finish {
-        artifact: <C::Message as Message>::ModelArtifact,
-    },
-    Cancel,
+/// Operation tokens emitted by an agent cell.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ready {
+    /// Authorizes one model call.
+    CallModel { call_id: ModelCallId },
+    /// Requests execution of the model's tool calls.
+    CallTools { tools: Vec<ToolCallId> },
+    /// Reports that no operation is in flight.
+    Standby,
 }

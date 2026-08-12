@@ -1,201 +1,118 @@
-use crate::cell::context::Context;
-use crate::cell::context::message::Message;
-use crate::cell::context::model::ModelArtifact as _;
-use crate::cell::context::tool::call::{ToolArtifact as _, ToolCall};
 use crate::cell::error::Error;
-use crate::cell::notice::Notice;
-use crate::cell::ready::Ready;
+use crate::cell::id::{ModelCallId, ToolCallId};
 use crate::cell::state::State;
 
 pub mod error;
 pub mod id;
-
-pub mod context;
-pub mod state;
-
 pub mod notice;
 pub mod ready;
+mod state;
+
+pub use notice::Notice;
+pub use ready::Ready;
 
 #[cfg(test)]
 mod tests;
 
-pub struct AgentCell<C>
-where
-    C: Context,
-{
-    state: State<<<C::Message as Message>::ToolCall as ToolCall>::Id>,
+/// The result of advancing one agent cell notice.
+pub type AgentCellResult = Result<Option<Ready>, Error>;
 
-    context: C,
-    buffer: Vec<<C::Message as Message>::Invocation>,
+/// A context-free state machine for one agent execution loop.
+pub struct AgentCell {
+    state: State,
 }
 
-/// The result of handling one notice: ready actions or a protocol error.
-pub type AgentCellRest<C> = Result<Vec<Ready<C>>, Error<C>>;
-
-impl<C> AgentCell<C>
-where
-    C: Context,
-{
-    pub fn handle(&mut self, notice: Notice<C>) -> AgentCellRest<C> {
+impl AgentCell {
+    /// Advances the cell by one notice.
+    pub fn handle(&mut self, notice: Notice) -> AgentCellResult {
         match notice {
-            Notice::Invocate { invocation } => self.handle_invocate(invocation),
-            Notice::Model { artifact, context } => self.handle_model(artifact, context),
-            Notice::Tool { artifact } => self.handle_tool(artifact),
+            Notice::CallModel => self.handle_call_model(),
+            Notice::ModelFinish { call_id, tools } => self.handle_model(call_id, tools),
+            Notice::ToolFinish { call_id } => self.handle_tool(call_id),
             Notice::Cancel => self.handle_cancel(),
         }
     }
 
-    fn handle_invocate(
-        &mut self,
-        invocation: <C::Message as Message>::Invocation,
-    ) -> AgentCellRest<C> {
-        if !matches!(&self.state, State::Standby) {
-            // Preserve the active operation's context and defer this invocation.
-            self.buffer.push(invocation);
-
-            return Ok(Vec::new());
-        }
-
-        self.context.append(invocation.into());
-        self.state = State::WaitModel;
-
-        Ok(vec![Ready::CallModel {
-            context: self.context.clone(),
-        }])
-    }
-
-    fn handle_model(
-        &mut self,
-        artifact: <C::Message as Message>::ModelArtifact,
-        context: Option<C>,
-    ) -> AgentCellRest<C> {
-        if !matches!(&self.state, State::WaitModel) {
+    fn handle_call_model(&mut self) -> AgentCellResult {
+        if !matches!(self.state, State::Standby) {
             return Err(Error::UnacceptableNotice {
-                notice: Notice::Model { artifact, context },
+                notice: error::NoticeKind::CallModel,
             });
         }
 
-        let tool_calls = artifact.tool_calls().to_vec();
+        let call_id = ModelCallId::new();
+        self.state = State::WaitModel {
+            call_id: call_id.clone(),
+        };
 
-        for (index, tool_call) in tool_calls.iter().enumerate() {
-            let duplicate = tool_calls[..index]
-                .iter()
-                .any(|existing| existing.id() == tool_call.id());
+        Ok(Some(Ready::CallModel { call_id }))
+    }
 
-            if duplicate {
+    fn handle_model(&mut self, call_id: ModelCallId, tools: Vec<ToolCallId>) -> AgentCellResult {
+        let State::WaitModel {
+            call_id: pending_call_id,
+        } = &self.state
+        else {
+            return Err(Error::UnacceptableNotice {
+                notice: error::NoticeKind::ModelFinish,
+            });
+        };
+
+        if pending_call_id != &call_id {
+            return Err(Error::UnknownModelCall { call_id });
+        }
+
+        let mut pending = std::collections::HashSet::with_capacity(tools.len());
+        for tool_call_id in &tools {
+            if !pending.insert(tool_call_id.clone()) {
                 return Err(Error::DuplicateToolCall {
-                    call_id: tool_call.id().clone(),
+                    call_id: tool_call_id.clone(),
                 });
             }
         }
 
-        if let Some(context) = context {
-            self.context = context;
-        }
-
-        let finish_artifact = artifact.clone();
-
-        self.context.append(artifact.into());
-
-        if !tool_calls.is_empty() {
-            let pending = tool_calls
-                .iter()
-                .map(|tool_call| tool_call.id().clone())
-                .collect();
-
-            self.state = State::WaitTools { pending };
-
-            let ready = tool_calls
-                .into_iter()
-                .map(|tool_call| Ready::CallTool { tool_call })
-                .collect();
-
-            return Ok(ready);
-        }
-
-        if self.buffer.is_empty() {
+        if tools.is_empty() {
             self.state = State::Standby;
-
-            return Ok(vec![Ready::Finish {
-                artifact: finish_artifact,
-            }]);
+            return Ok(Some(Ready::Standby));
         }
 
-        for invocation in self.buffer.drain(..) {
-            self.context.append(invocation.into());
-        }
-
-        self.state = State::WaitModel;
-
-        Ok(vec![Ready::CallModel {
-            context: self.context.clone(),
-        }])
+        self.state = State::WaitTools { tools: pending };
+        Ok(Some(Ready::CallTools { tools }))
     }
 
-    fn handle_tool(&mut self, artifact: <C::Message as Message>::ToolArtifact) -> AgentCellRest<C> {
-        let State::WaitTools { pending } = &mut self.state else {
+    fn handle_tool(&mut self, call_id: ToolCallId) -> AgentCellResult {
+        let State::WaitTools { tools } = &mut self.state else {
             return Err(Error::UnacceptableNotice {
-                notice: Notice::Tool { artifact },
+                notice: error::NoticeKind::ToolFinish,
             });
         };
 
-        let call_id = artifact.call_id().clone();
-
-        let Some(index) = pending.iter().position(|pending| pending == &call_id) else {
+        if !tools.contains(&call_id) {
             return Err(Error::UnknownToolCall { call_id });
-        };
-
-        pending.remove(index);
-
-        let is_complete = pending.is_empty();
-
-        self.context.append(artifact.into());
-
-        if !is_complete {
-            return Ok(Vec::new());
         }
 
-        for invocation in self.buffer.drain(..) {
-            self.context.append(invocation.into());
+        tools.remove(&call_id);
+
+        if !tools.is_empty() {
+            return Ok(None);
         }
 
-        self.state = State::WaitModel;
-
-        Ok(vec![Ready::CallModel {
-            context: self.context.clone(),
-        }])
+        self.state = State::Standby;
+        Ok(Some(Ready::Standby))
     }
 
-    fn handle_cancel(&mut self) -> AgentCellRest<C> {
-        self.buffer.clear();
+    /// Invalidates all in-flight tokens and returns the cell to standby.
+    fn handle_cancel(&mut self) -> AgentCellResult {
         self.state = State::Standby;
 
-        Ok(vec![Ready::Cancel])
+        Ok(Some(Ready::Standby))
     }
 }
 
-impl<C> From<C> for AgentCell<C>
-where
-    C: Context,
-{
-    fn from(value: C) -> Self {
-        Self {
-            state: State::Standby,
-            context: value,
-            buffer: Default::default(),
-        }
-    }
-}
-
-impl<C> Default for AgentCell<C>
-where
-    C: Context + Default,
-{
+impl Default for AgentCell {
     fn default() -> Self {
         Self {
             state: State::Standby,
-            context: Default::default(),
-            buffer: Default::default(),
         }
     }
 }
