@@ -1,4 +1,5 @@
 [linters]
+no-allow = true
 no-inline-tests = true
 spacing-style = true
 use-style = true
