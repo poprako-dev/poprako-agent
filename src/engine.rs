@@ -33,6 +33,7 @@ use crate::engine::id::AgentId;
 use crate::engine::notice::Notice;
 use crate::engine::run::AgentRun;
 use crate::engine::tree::AgentTree;
+use crate::engine::wait::AgentWait;
 use crate::engine::watch::AgentWatch;
 
 pub use crate::cell::id::ModelCallId;
@@ -76,9 +77,7 @@ impl AgentEngine {
                 &mut self.agents,
                 &mut self.tree,
                 &mut self.watch,
-                parent_id,
-                call_id,
-                wait_mode,
+                AgentWait::new(parent_id, call_id, wait_mode),
                 tool_specs,
                 enable_embedded_tools,
             ),

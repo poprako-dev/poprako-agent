@@ -112,22 +112,15 @@ pub fn spawn_agent(
 }
 
 /// Creates, attaches, watches, and starts a child agent.
-///
-/// Accepts one parameter per notice field and state slice.
-#[allow(clippy::too_many_arguments)]
 pub fn attach_agent(
     agents: &mut HashMap<AgentId, AgentRun>,
     tree: &mut AgentTree,
     watch: &mut AgentWatch,
-    parent_id: AgentId,
-    call_id: ToolCallId,
-    mode: WaitMode,
+    wait: AgentWait,
     tool_specs: Vec<ToolSpecId>,
     embedded: bool,
 ) -> AgentEngineResult {
     //
-    let wait = AgentWait::new(parent_id.clone(), call_id, mode);
-
     validate_wait(agents, watch, &wait, None)?;
 
     let (ready_specs, active_specs) = mapping::prepare_tool_specs(tool_specs, embedded)?;
@@ -143,6 +136,8 @@ pub fn attach_agent(
     let observed_call_id = mapping::call_id_from_ready(&agent_id, &ready)?.clone();
 
     let mapped = mapping::map_call_model(agent_id.clone(), ready_specs, ready)?;
+
+    let parent_id = wait.waiter_id().clone();
 
     watch.try_bind(agent_id.clone(), observed_call_id, wait)?;
 
