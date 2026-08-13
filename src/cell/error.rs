@@ -4,9 +4,6 @@ use crate::engine::tool::call::ToolCallId;
 /// A completion notice whose acceptance depends on the current state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
-    /// A model-call request notice.
-    CallModel,
-
     /// A model-completion notice.
     ModelFinish,
 

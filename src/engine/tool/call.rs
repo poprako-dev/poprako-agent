@@ -7,6 +7,11 @@ impl ToolCallId {
     pub fn new(value: String) -> Self {
         Self(value)
     }
+
+    /// Returns the protocol string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl From<String> for ToolCallId {

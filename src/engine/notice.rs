@@ -2,40 +2,89 @@ use crate::cell::id::ModelCallId;
 use crate::engine::id::AgentId;
 use crate::engine::tool::call::ToolCallId;
 use crate::engine::tool::{ToolCallRef, ToolSpecId};
+use crate::engine::wait::{AgentWait, WaitMode};
+use crate::engine::watch_id::WatchId;
 
 /// An operation delivered to the agent engine.
+#[derive(Clone, Debug)]
 pub enum Notice {
-    /// Creates or activates an agent and requests a model-call token.
-    CallModel {
-        /// `None` creates an agent; `Some` activates an existing agent.
-        agent_id: Option<AgentId>,
-        /// External tool specifications visible to this model call.
+    /// Creates and starts an unattached root agent.
+    SpawnAgent {
+        /// External tools visible to the model.
         tool_specs: Vec<ToolSpecId>,
-        /// Whether the engine adds its embedded tool specifications.
+        /// Whether embedded tools are visible.
         enable_embedded_tools: bool,
     },
 
-    /// Reports a model completion and its typed tool-call references.
-    ModelFinish {
-        /// The agent whose model call completed.
+    /// Creates a child, attaches it to a parent, and starts it.
+    AttachAgent {
+        /// Fixed parent of the new agent.
+        parent_id: AgentId,
+        /// Parent call-agent tool call.
+        call_id: ToolCallId,
+        /// Completion behavior for the parent.
+        wait_mode: WaitMode,
+        /// External tools visible to the child.
+        tool_specs: Vec<ToolSpecId>,
+        /// Whether embedded tools are visible.
+        enable_embedded_tools: bool,
+    },
+
+    /// Starts an existing agent without changing its parent.
+    CallAgent {
+        /// Existing agent to start.
         agent_id: AgentId,
-        /// The completed model-call token.
+        /// Optional agent waiting for this run.
+        wait: Option<AgentWait>,
+        /// External tools visible to the model.
+        tool_specs: Vec<ToolSpecId>,
+        /// Whether embedded tools are visible.
+        enable_embedded_tools: bool,
+    },
+
+    /// Subscribes an additional waiter to a specific active run.
+    WatchAgent {
+        /// Agent whose run is observed.
+        target_id: AgentId,
+        /// Exact active model call identifying the run.
+        target_call_id: ModelCallId,
+        /// Waiting agent tool call and behavior.
+        wait: AgentWait,
+    },
+
+    /// Reports that processing an agent notification finished.
+    NotifyAgentFinish {
+        /// Delivered watch identifier.
+        watch_id: WatchId,
+    },
+
+    /// Recursively releases an agent and its descendants.
+    FreeAgent {
+        /// Root of the released subtree.
+        agent_id: AgentId,
+    },
+
+    /// Completes one model call.
+    ModelFinish {
+        /// Agent whose model completed.
+        agent_id: AgentId,
+        /// Completed model call identifier.
         call_id: ModelCallId,
         /// Tool calls requested by the model.
         tools: Vec<ToolCallRef>,
     },
 
-    /// Reports completion of one pending tool call.
+    /// Completes one pending tool call.
     ToolFinish {
-        /// The agent whose tool call completed.
+        /// Agent owning the tool call.
         agent_id: AgentId,
-        /// The completed tool-call token.
+        /// Completed tool call identifier.
         call_id: ToolCallId,
     },
 
-    /// Cancels all in-flight operations for one agent.
+    /// Cancels only the addressed agent's current run.
     Cancel {
-        /// The agent to return to standby.
+        /// Agent to return to standby.
         agent_id: AgentId,
     },
 }

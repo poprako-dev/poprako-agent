@@ -1,40 +1,84 @@
 use crate::cell::id::ModelCallId;
+use crate::engine::error::Error;
 use crate::engine::id::AgentId;
 use crate::engine::tool::call::ToolCallId;
 use crate::engine::tool::{ToolCallRef, ToolSpecId};
+use crate::engine::watch_id::WatchId;
+
+/// Result of handling one engine notice.
+pub type AgentEngineResult = Result<Vec<Ready>, Error>;
+
+/// Reason an observed agent run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentNoticeKind {
+    /// The run completed normally.
+    Standby,
+
+    /// The run was cancelled.
+    Cancelled,
+
+    /// The agent was released.
+    Freed,
+}
 
 /// Addressed work emitted by the agent engine.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ready {
-    /// Authorizes one model call with its final visible tool set.
+    /// Authorizes one model call.
     CallModel {
-        /// The agent authorized to call the model.
+        /// Agent authorized to call the model.
         agent_id: AgentId,
-        /// The issued model-call token.
+        /// Issued model call identifier.
         call_id: ModelCallId,
-        /// The final tool specifications visible to the model.
+        /// Final visible tool set.
         tool_specs: Vec<ToolSpecId>,
     },
 
-    /// Requests execution of ordinary tool calls.
+    /// Requests execution of ordinary tools.
     CallTools {
-        /// The agent that requested the tools.
+        /// Agent requesting tools.
         agent_id: AgentId,
-        /// Ordinary tool calls to execute.
+        /// Ordinary tool calls.
         tools: Vec<ToolCallRef>,
     },
 
     /// Requests external handling of an embedded agent call.
     CallAgent {
-        /// The agent that requested another agent.
+        /// Agent owning the embedded call.
         agent_id: AgentId,
-        /// The parent tool-call token completed by the external coordinator.
+        /// Embedded tool call identifier.
         call_id: ToolCallId,
     },
 
-    /// Reports that one agent has no operation in flight.
+    /// Reports an idle agent.
     Standby {
-        /// The agent with no operation in flight.
+        /// Agent with no operation in flight.
         agent_id: AgentId,
+    },
+
+    /// Delivers a one-shot observed-run notification.
+    NotifyAgent {
+        /// Watch whose notification must be processed.
+        watch_id: WatchId,
+        /// Agent receiving the notification.
+        waiter_id: AgentId,
+        /// Observed agent.
+        target_id: AgentId,
+        /// Waiter's original tool call.
+        call_id: ToolCallId,
+        /// Reason the observed run ended.
+        kind: AgentNoticeKind,
+    },
+
+    /// Reports that a call can be retried after its target becomes standby.
+    RetryLater {
+        /// Busy agent.
+        target_id: AgentId,
+    },
+
+    /// Reports agents removed in root-first order.
+    AgentsFreed {
+        /// Released subtree in root-first order.
+        agents: Vec<AgentId>,
     },
 }

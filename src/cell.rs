@@ -24,7 +24,7 @@ pub use notice::Notice;
 pub use ready::Ready;
 
 /// The result of advancing one agent cell notice.
-pub type AgentCellResult = Result<Option<Ready>, Error>;
+pub type AgentCellResult = Result<Ready, Error>;
 
 /// A context-free state machine for one agent execution loop.
 pub struct AgentCell {
@@ -48,14 +48,21 @@ impl AgentCell {
         }
     }
 
+    /// Returns whether a tool call is pending in the active round.
+    pub fn contains_tool_call(&self, call_id: &ToolCallId) -> bool {
+        //
+        let State::WaitTools { tools } = &self.state else {
+            return false;
+        };
+
+        tools.contains(call_id)
+    }
+
     // Rejects a model-call request unless the cell is in standby.
     fn handle_call_model(&mut self) -> AgentCellResult {
         //
         if !matches!(self.state, State::Standby) {
-            //
-            return Err(Error::UnacceptableNotice {
-                notice: NoticeKind::CallModel,
-            });
+            return Ok(Ready::RetryLater);
         }
 
         let call_id = ModelCallId::new();
@@ -64,7 +71,7 @@ impl AgentCell {
             call_id: call_id.clone(),
         };
 
-        Ok(Some(Ready::CallModel { call_id }))
+        Ok(Ready::CallModel { call_id })
     }
 
     // Accepts a model completion when a model call is in flight.
@@ -100,12 +107,12 @@ impl AgentCell {
             //
             self.state = State::Standby;
 
-            return Ok(Some(Ready::Standby));
+            return Ok(Ready::Standby);
         }
 
         self.state = State::WaitTools { tools: pending };
 
-        Ok(Some(Ready::CallTools { tools }))
+        Ok(Ready::CallTools { tools })
     }
 
     // Accepts a tool completion when tool calls are in flight.
@@ -125,12 +132,12 @@ impl AgentCell {
         tools.remove(&call_id);
 
         if !tools.is_empty() {
-            return Ok(None);
+            return Ok(Ready::Pending);
         }
 
         self.state = State::Standby;
 
-        Ok(Some(Ready::Standby))
+        Ok(Ready::Standby)
     }
 
     // Invalidates all in-flight tokens and returns the cell to standby.
@@ -138,7 +145,7 @@ impl AgentCell {
         //
         self.state = State::Standby;
 
-        Ok(Some(Ready::Standby))
+        Ok(Ready::Standby)
     }
 }
 

@@ -1,321 +1,497 @@
+mod atomic;
+mod buffer;
+mod cancel;
+mod cycle;
+mod held;
+mod protocol;
+
 use super::*;
 
 use crate::engine::error::Error;
+use crate::engine::id::AgentId;
 use crate::engine::notice::Notice;
-use crate::engine::ready::Ready;
+use crate::engine::ready::{AgentNoticeKind, Ready};
+use crate::engine::tool::ToolCallRef;
+use crate::engine::tool::ToolSpecId;
 use crate::engine::tool::call::ToolCallId;
-use crate::engine::tool::{ToolCallRef, ToolSpecId, ToolSpecIdError};
+use crate::engine::wait::{AgentWait, WaitMode};
 
-fn spec(domain: &str, name: &str) -> ToolSpecId {
-    ToolSpecId::new(domain.to_string(), name.to_string()).unwrap()
-}
-
-fn tool(call_id: &str, spec_id: ToolSpecId) -> ToolCallRef {
-    ToolCallRef::new(ToolCallId::new(call_id.to_string()), spec_id)
-}
-
-fn start_model(
-    engine: &mut AgentEngine,
-    agent_id: Option<AgentId>,
-    tool_specs: Vec<ToolSpecId>,
-    enable_embedded_tools: bool,
-) -> (AgentId, crate::cell::id::ModelCallId, Vec<ToolSpecId>) {
+fn spawn(engine: &mut AgentEngine, embedded: bool) -> (AgentId, ModelCallId) {
     let ready = engine
-        .handle(Notice::CallModel {
-            agent_id,
-            tool_specs,
-            enable_embedded_tools,
+        .handle(Notice::SpawnAgent {
+            tool_specs: Vec::new(),
+            enable_embedded_tools: embedded,
         })
         .unwrap();
-
     let [
         Ready::CallModel {
-            agent_id,
-            call_id,
-            tool_specs,
+            agent_id, call_id, ..
         },
     ] = ready.as_slice()
     else {
-        panic!("expected one model-call token");
+        panic!("expected model call");
     };
+    (agent_id.clone(), call_id.clone())
+}
 
-    (agent_id.clone(), call_id.clone(), tool_specs.clone())
+fn make_waiter(engine: &mut AgentEngine) -> (AgentId, ModelCallId, ToolCallId) {
+    let (agent_id, model_id) = spawn(engine, true);
+    let tool_id = ToolCallId::new("call-agent".to_string());
+    engine
+        .handle(Notice::ModelFinish {
+            agent_id: agent_id.clone(),
+            call_id: model_id.clone(),
+            tools: vec![ToolCallRef::new(tool_id.clone(), ToolSpecId::call_agent())],
+        })
+        .unwrap();
+    (agent_id, model_id, tool_id)
 }
 
 #[test]
-fn tool_spec_id_requires_ascii_kebab_case() {
-    assert_eq!(
-        spec("weather", "get-forecast").to_string(),
-        "weather/get-forecast"
-    );
-    assert_eq!(
-        ToolSpecId::new("BadDomain".to_string(), "tool".to_string()),
-        Err(ToolSpecIdError::InvalidDomain {
-            domain: "BadDomain".to_string(),
-        })
-    );
-    assert_eq!(
-        ToolSpecId::new("domain".to_string(), "bad_name".to_string()),
-        Err(ToolSpecIdError::InvalidName {
-            name: "bad_name".to_string(),
-        })
-    );
-}
-
-#[test]
-fn tool_conflicts_use_the_complete_id() {
+fn attach_watches_child_and_blocking_finish_completes_parent() {
     let mut engine = AgentEngine::default();
-    let (_, _, visible) = start_model(
-        &mut engine,
-        None,
-        vec![spec("one", "search"), spec("two", "search")],
-        false,
-    );
-    assert_eq!(visible, vec![spec("one", "search"), spec("two", "search")]);
-
-    let duplicate = engine.handle(Notice::CallModel {
-        agent_id: None,
-        tool_specs: vec![spec("one", "search"), spec("one", "search")],
-        enable_embedded_tools: false,
-    });
-    assert_eq!(
-        duplicate,
-        Err(Error::DuplicateToolSpec {
-            spec_id: spec("one", "search"),
-        })
-    );
-}
-
-#[test]
-fn embedded_domain_is_reserved_and_call_agent_is_explicitly_enabled() {
-    let mut engine = AgentEngine::default();
-    let reserved = engine.handle(Notice::CallModel {
-        agent_id: None,
-        tool_specs: vec![spec("embedded", "custom")],
-        enable_embedded_tools: false,
-    });
-    assert_eq!(
-        reserved,
-        Err(Error::ReservedToolDomain {
-            spec_id: spec("embedded", "custom"),
-        })
-    );
-
-    let (_, _, visible) = start_model(&mut engine, None, Vec::new(), true);
-    assert_eq!(visible, vec![ToolSpecId::call_agent()]);
-}
-
-#[test]
-fn unknown_agent_is_rejected_and_busy_agent_keeps_its_tool_set() {
-    let mut engine = AgentEngine::default();
-    let unknown = AgentId::new();
-    assert_eq!(
-        engine.handle(Notice::CallModel {
-            agent_id: Some(unknown.clone()),
+    let (parent_id, _, tool_id) = make_waiter(&mut engine);
+    let ready = engine
+        .handle(Notice::AttachAgent {
+            parent_id: parent_id.clone(),
+            call_id: tool_id.clone(),
+            wait_mode: WaitMode::Blocking,
             tool_specs: Vec::new(),
             enable_embedded_tools: false,
-        }),
-        Err(Error::UnknownAgent { agent_id: unknown })
-    );
-
-    let first_spec = spec("first", "tool");
-    let (agent_id, call_id, _) = start_model(&mut engine, None, vec![first_spec.clone()], false);
-    assert!(matches!(
-        engine.handle(Notice::CallModel {
-            agent_id: Some(agent_id.clone()),
-            tool_specs: vec![spec("second", "tool")],
-            enable_embedded_tools: false,
-        }),
-        Err(Error::AgentCell { .. })
-    ));
-
-    assert!(matches!(
-        engine.handle(Notice::ModelFinish {
-            agent_id,
+        })
+        .unwrap();
+    let [
+        Ready::CallModel {
+            agent_id: child_id,
             call_id,
-            tools: vec![tool("call", first_spec)],
-        }),
-        Ok(ready) if matches!(ready.as_slice(), [Ready::CallTools { .. }])
-    ));
-}
-
-#[test]
-fn model_calls_are_authorized_by_the_current_round_tool_set() {
-    let mut engine = AgentEngine::default();
-    let allowed = spec("allowed", "tool");
-    let (agent_id, call_id, _) = start_model(&mut engine, None, vec![allowed.clone()], false);
-
-    assert_eq!(
-        engine.handle(Notice::ModelFinish {
-            agent_id: agent_id.clone(),
+            ..
+        },
+    ] = ready.as_slice()
+    else {
+        panic!("expected child model call");
+    };
+    let finished = engine
+        .handle(Notice::ModelFinish {
+            agent_id: child_id.clone(),
             call_id: call_id.clone(),
-            tools: vec![tool("call", spec("other", "tool"))],
-        }),
-        Err(Error::UnauthorizedToolSpec {
-            spec_id: spec("other", "tool"),
-        })
-    );
-
-    let ready = engine
-        .handle(Notice::ModelFinish {
-            agent_id,
-            call_id,
-            tools: vec![tool("call", allowed)],
-        })
-        .unwrap();
-    assert!(matches!(ready.as_slice(), [Ready::CallTools { .. }]));
-}
-
-#[test]
-fn duplicate_tool_call_ids_do_not_advance_the_cell() {
-    let mut engine = AgentEngine::default();
-    let spec_id = spec("domain", "tool");
-    let (agent_id, call_id, _) = start_model(&mut engine, None, vec![spec_id.clone()], false);
-
-    assert_eq!(
-        engine.handle(Notice::ModelFinish {
-            agent_id: agent_id.clone(),
-            call_id: call_id.clone(),
-            tools: vec![tool("same", spec_id.clone()), tool("same", spec_id.clone())],
-        }),
-        Err(Error::DuplicateToolCall {
-            call_id: ToolCallId::new("same".to_string()),
-        })
-    );
-
-    assert!(
-        engine
-            .handle(Notice::ModelFinish {
-                agent_id,
-                call_id,
-                tools: vec![tool("unique", spec_id)],
-            })
-            .is_ok()
-    );
-}
-
-#[test]
-fn ordinary_tools_are_grouped_and_agent_calls_are_intercepted() {
-    let mut engine = AgentEngine::default();
-    let ordinary = spec("domain", "ordinary");
-    let (agent_id, call_id, _) = start_model(&mut engine, None, vec![ordinary.clone()], true);
-    let ordinary_call = tool("ordinary-call", ordinary);
-
-    let ready = engine
-        .handle(Notice::ModelFinish {
-            agent_id: agent_id.clone(),
-            call_id,
-            tools: vec![
-                tool("agent-one", ToolSpecId::call_agent()),
-                ordinary_call.clone(),
-                tool("agent-two", ToolSpecId::call_agent()),
-            ],
-        })
-        .unwrap();
-
-    assert_eq!(
-        ready,
-        vec![
-            Ready::CallTools {
-                agent_id: agent_id.clone(),
-                tools: vec![ordinary_call],
-            },
-            Ready::CallAgent {
-                agent_id: agent_id.clone(),
-                call_id: ToolCallId::new("agent-one".to_string()),
-            },
-            Ready::CallAgent {
-                agent_id,
-                call_id: ToolCallId::new("agent-two".to_string()),
-            },
-        ]
-    );
-}
-
-#[test]
-fn external_tool_finishes_control_when_an_agent_returns_to_standby() {
-    let mut engine = AgentEngine::default();
-    let (agent_id, call_id, _) = start_model(&mut engine, None, Vec::new(), true);
-    engine
-        .handle(Notice::ModelFinish {
-            agent_id: agent_id.clone(),
-            call_id,
-            tools: vec![tool("child", ToolSpecId::call_agent())],
-        })
-        .unwrap();
-
-    let ready = engine
-        .handle(Notice::ToolFinish {
-            agent_id: agent_id.clone(),
-            call_id: ToolCallId::new("child".to_string()),
-        })
-        .unwrap();
-    assert_eq!(ready, vec![Ready::Standby { agent_id }]);
-}
-
-#[test]
-fn tool_sets_change_between_rounds_and_agents_are_isolated() {
-    let mut engine = AgentEngine::default();
-    let (first_agent, first_call, _) =
-        start_model(&mut engine, None, vec![spec("round", "one")], false);
-    let (second_agent, second_call, _) =
-        start_model(&mut engine, None, vec![spec("other", "tool")], false);
-
-    engine
-        .handle(Notice::ModelFinish {
-            agent_id: first_agent.clone(),
-            call_id: first_call,
             tools: Vec::new(),
         })
         .unwrap();
-    let (_, next_call, _) = start_model(
-        &mut engine,
-        Some(first_agent.clone()),
-        vec![spec("round", "two")],
-        false,
-    );
-
+    let Ready::NotifyAgent {
+        watch_id,
+        kind: AgentNoticeKind::Standby,
+        ..
+    } = &finished[1]
+    else {
+        panic!("expected notification");
+    };
     assert_eq!(
-        engine.handle(Notice::ModelFinish {
-            agent_id: first_agent,
-            call_id: next_call,
-            tools: vec![tool("old", spec("round", "one"))],
-        }),
-        Err(Error::UnauthorizedToolSpec {
-            spec_id: spec("round", "one"),
-        })
-    );
-    assert!(
         engine
-            .handle(Notice::ModelFinish {
-                agent_id: second_agent,
-                call_id: second_call,
-                tools: vec![tool("other", spec("other", "tool"))],
+            .handle(Notice::NotifyAgentFinish {
+                watch_id: watch_id.clone()
             })
-            .is_ok()
+            .unwrap(),
+        vec![Ready::Standby {
+            agent_id: parent_id
+        }]
     );
 }
 
 #[test]
-fn cancel_clears_the_active_round_without_removing_the_agent() {
+fn busy_call_is_stateless_then_succeeds() {
     let mut engine = AgentEngine::default();
-    let (agent_id, _, _) = start_model(&mut engine, None, vec![spec("domain", "tool")], false);
-
+    let (agent_id, call_id) = spawn(&mut engine, false);
+    let ready = engine
+        .handle(Notice::CallAgent {
+            agent_id: agent_id.clone(),
+            wait: None,
+            tool_specs: Vec::new(),
+            enable_embedded_tools: false,
+        })
+        .unwrap();
+    let [Ready::RetryLater { target_id }] = ready.as_slice() else {
+        panic!("expected retry");
+    };
+    assert_eq!(target_id, &agent_id);
     assert_eq!(
-        engine.handle(Notice::Cancel {
-            agent_id: agent_id.clone(),
-        }),
-        Ok(vec![Ready::Standby {
-            agent_id: agent_id.clone(),
-        }])
-    );
-    assert!(
         engine
-            .handle(Notice::CallModel {
-                agent_id: Some(agent_id),
+            .handle(Notice::CallAgent {
+                agent_id: agent_id.clone(),
+                wait: None,
                 tool_specs: Vec::new(),
                 enable_embedded_tools: false,
             })
-            .is_ok()
+            .unwrap(),
+        ready
+    );
+    engine
+        .handle(Notice::ModelFinish {
+            agent_id: agent_id.clone(),
+            call_id,
+            tools: Vec::new(),
+        })
+        .unwrap();
+    assert!(matches!(
+        engine
+            .handle(Notice::CallAgent {
+                agent_id,
+                wait: None,
+                tool_specs: Vec::new(),
+                enable_embedded_tools: false,
+            })
+            .unwrap()
+            .as_slice(),
+        [Ready::CallModel { .. }]
+    ));
+}
+
+#[test]
+fn freeing_a_target_notifies_external_waiters() {
+    let mut engine = AgentEngine::default();
+    let (waiter_id, _, tool_id) = make_waiter(&mut engine);
+    let (target_id, target_call_id) = spawn(&mut engine, false);
+    engine
+        .handle(Notice::WatchAgent {
+            target_id: target_id.clone(),
+            target_call_id,
+            wait: AgentWait::new(waiter_id, tool_id, WaitMode::NonBlocking),
+        })
+        .unwrap();
+    let ready = engine
+        .handle(Notice::FreeAgent {
+            agent_id: target_id,
+        })
+        .unwrap();
+    assert!(matches!(
+        ready.as_slice(),
+        [
+            Ready::AgentsFreed { .. },
+            Ready::NotifyAgent {
+                kind: AgentNoticeKind::Freed,
+                ..
+            }
+        ]
+    ));
+}
+
+#[test]
+fn spawn_creates_independent_roots_and_free_invalidates_late_tokens() {
+    let mut engine = AgentEngine::default();
+    let (first_id, first_call) = spawn(&mut engine, false);
+    let (second_id, _) = spawn(&mut engine, false);
+
+    assert_ne!(first_id, second_id);
+    assert_eq!(
+        engine
+            .handle(Notice::FreeAgent {
+                agent_id: first_id.clone(),
+            })
+            .unwrap(),
+        vec![Ready::AgentsFreed {
+            agents: vec![first_id.clone()],
+        }]
+    );
+    assert_eq!(
+        engine.handle(Notice::ModelFinish {
+            agent_id: first_id.clone(),
+            call_id: first_call,
+            tools: Vec::new(),
+        }),
+        Err(Error::UnknownAgent { agent_id: first_id })
+    );
+    assert!(engine.agents.contains_key(&second_id));
+}
+
+#[test]
+fn free_middle_node_removes_only_its_subtree_in_root_first_order() {
+    let mut engine = AgentEngine::default();
+    let (root_id, _, root_tool) = make_waiter(&mut engine);
+    let middle_ready = engine
+        .handle(Notice::AttachAgent {
+            parent_id: root_id.clone(),
+            call_id: root_tool,
+            wait_mode: WaitMode::NonBlocking,
+            tool_specs: Vec::new(),
+            enable_embedded_tools: true,
+        })
+        .unwrap();
+    let [
+        Ready::CallModel {
+            agent_id: middle_id,
+            call_id: middle_call,
+            ..
+        },
+    ] = middle_ready.as_slice()
+    else {
+        panic!("expected middle model call");
+    };
+    let leaf_tool = ToolCallId::new("leaf".to_string());
+    engine
+        .handle(Notice::ModelFinish {
+            agent_id: middle_id.clone(),
+            call_id: middle_call.clone(),
+            tools: vec![ToolCallRef::new(
+                leaf_tool.clone(),
+                ToolSpecId::call_agent(),
+            )],
+        })
+        .unwrap();
+    let leaf_ready = engine
+        .handle(Notice::AttachAgent {
+            parent_id: middle_id.clone(),
+            call_id: leaf_tool,
+            wait_mode: WaitMode::Blocking,
+            tool_specs: Vec::new(),
+            enable_embedded_tools: false,
+        })
+        .unwrap();
+    let [
+        Ready::CallModel {
+            agent_id: leaf_id, ..
+        },
+    ] = leaf_ready.as_slice()
+    else {
+        panic!("expected leaf model call");
+    };
+
+    let freed = engine
+        .handle(Notice::FreeAgent {
+            agent_id: middle_id.clone(),
+        })
+        .unwrap();
+    assert!(matches!(
+        freed.first(),
+        Some(Ready::AgentsFreed { agents })
+            if agents == &vec![middle_id.clone(), leaf_id.clone()]
+    ));
+    assert!(engine.agents.contains_key(&root_id));
+    assert!(!engine.agents.contains_key(middle_id));
+    assert!(!engine.agents.contains_key(leaf_id));
+}
+
+#[test]
+fn cancel_notifies_watches_without_releasing_descendants() {
+    let mut engine = AgentEngine::default();
+    let (parent_id, _, parent_tool) = make_waiter(&mut engine);
+    let child_ready = engine
+        .handle(Notice::AttachAgent {
+            parent_id,
+            call_id: parent_tool,
+            wait_mode: WaitMode::Blocking,
+            tool_specs: Vec::new(),
+            enable_embedded_tools: false,
+        })
+        .unwrap();
+    let [
+        Ready::CallModel {
+            agent_id: child_id, ..
+        },
+    ] = child_ready.as_slice()
+    else {
+        panic!("expected child");
+    };
+
+    let ready = engine
+        .handle(Notice::Cancel {
+            agent_id: child_id.clone(),
+        })
+        .unwrap();
+    assert!(matches!(
+        ready.as_slice(),
+        [
+            Ready::Standby { .. },
+            Ready::NotifyAgent {
+                kind: AgentNoticeKind::Cancelled,
+                ..
+            }
+        ]
+    ));
+    assert!(engine.agents.contains_key(child_id));
+}
+
+#[test]
+fn one_run_notifies_multiple_watches_once() {
+    let mut engine = AgentEngine::default();
+    let (first_waiter, _, first_tool) = make_waiter(&mut engine);
+    let (second_waiter, _, second_tool) = make_waiter(&mut engine);
+    let (target_id, target_call) = spawn(&mut engine, false);
+
+    for wait in [
+        AgentWait::new(first_waiter, first_tool, WaitMode::NonBlocking),
+        AgentWait::new(second_waiter, second_tool, WaitMode::NonBlocking),
+    ] {
+        engine
+            .handle(Notice::WatchAgent {
+                target_id: target_id.clone(),
+                target_call_id: target_call.clone(),
+                wait,
+            })
+            .unwrap();
+    }
+
+    let ready = engine
+        .handle(Notice::ModelFinish {
+            agent_id: target_id.clone(),
+            call_id: target_call,
+            tools: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(ready.len(), 3);
+    assert!(
+        ready[1..]
+            .iter()
+            .all(|item| matches!(item, Ready::NotifyAgent { .. }))
+    );
+    assert_eq!(
+        engine
+            .handle(Notice::Cancel {
+                agent_id: target_id,
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn non_blocking_notification_finish_does_not_advance_waiter() {
+    let mut engine = AgentEngine::default();
+    let (waiter_id, _, waiter_tool) = make_waiter(&mut engine);
+    let (target_id, target_call) = spawn(&mut engine, false);
+    engine
+        .handle(Notice::WatchAgent {
+            target_id: target_id.clone(),
+            target_call_id: target_call.clone(),
+            wait: AgentWait::new(
+                waiter_id.clone(),
+                waiter_tool.clone(),
+                WaitMode::NonBlocking,
+            ),
+        })
+        .unwrap();
+    assert_eq!(
+        engine
+            .handle(Notice::ToolFinish {
+                agent_id: waiter_id.clone(),
+                call_id: waiter_tool,
+            })
+            .unwrap(),
+        vec![Ready::Standby {
+            agent_id: waiter_id.clone(),
+        }]
+    );
+    let ready = engine
+        .handle(Notice::ModelFinish {
+            agent_id: target_id,
+            call_id: target_call,
+            tools: Vec::new(),
+        })
+        .unwrap();
+    let Ready::NotifyAgent { watch_id, .. } = &ready[1] else {
+        panic!("expected notification");
+    };
+    assert!(
+        engine
+            .handle(Notice::NotifyAgentFinish {
+                watch_id: watch_id.clone(),
+            })
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        engine.handle(Notice::ToolFinish {
+            agent_id: waiter_id,
+            call_id: ToolCallId::new("late".to_string()),
+        }),
+        Err(Error::UnacceptableAgentOperation { .. })
+    ));
+}
+
+#[test]
+fn watch_rejects_wrong_round_self_wait_and_invalid_tool_call_atomically() {
+    let mut engine = AgentEngine::default();
+    let (waiter_id, _, waiter_tool) = make_waiter(&mut engine);
+    let (target_id, target_call) = spawn(&mut engine, false);
+    let wrong_call = ModelCallId::new();
+
+    assert_eq!(
+        engine.handle(Notice::WatchAgent {
+            target_id: target_id.clone(),
+            target_call_id: wrong_call,
+            wait: AgentWait::new(waiter_id.clone(), waiter_tool.clone(), WaitMode::Blocking,),
+        }),
+        Err(Error::TargetNotRunning {
+            agent_id: target_id.clone(),
+        })
+    );
+    assert_eq!(
+        engine.handle(Notice::WatchAgent {
+            target_id: waiter_id.clone(),
+            target_call_id: target_call.clone(),
+            wait: AgentWait::new(waiter_id.clone(), waiter_tool.clone(), WaitMode::Blocking,),
+        }),
+        Err(Error::AgentCannotWatchSelf {
+            agent_id: waiter_id.clone(),
+        })
+    );
+    let invalid = ToolCallId::new("invalid".to_string());
+    assert_eq!(
+        engine.handle(Notice::WatchAgent {
+            target_id: target_id.clone(),
+            target_call_id: target_call.clone(),
+            wait: AgentWait::new(waiter_id.clone(), invalid.clone(), WaitMode::Blocking),
+        }),
+        Err(Error::InvalidAgentWait {
+            agent_id: waiter_id.clone(),
+            call_id: invalid,
+        })
+    );
+    assert!(
+        engine
+            .handle(Notice::WatchAgent {
+                target_id,
+                target_call_id: target_call,
+                wait: AgentWait::new(waiter_id, waiter_tool, WaitMode::Blocking),
+            })
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn freeing_busy_target_makes_later_call_unknown() {
+    let mut engine = AgentEngine::default();
+    let (target_id, _) = spawn(&mut engine, false);
+    let ready = engine
+        .handle(Notice::CallAgent {
+            agent_id: target_id.clone(),
+            wait: None,
+            tool_specs: Vec::new(),
+            enable_embedded_tools: false,
+        })
+        .unwrap();
+    let [Ready::RetryLater { .. }] = ready.as_slice() else {
+        panic!("expected retry");
+    };
+    assert_eq!(
+        engine
+            .handle(Notice::FreeAgent {
+                agent_id: target_id.clone(),
+            })
+            .unwrap(),
+        vec![Ready::AgentsFreed {
+            agents: vec![target_id.clone()],
+        }]
+    );
+    assert_eq!(
+        engine.handle(Notice::CallAgent {
+            agent_id: target_id.clone(),
+            wait: None,
+            tool_specs: Vec::new(),
+            enable_embedded_tools: false,
+        }),
+        Err(Error::UnknownAgent {
+            agent_id: target_id,
+        })
     );
 }
